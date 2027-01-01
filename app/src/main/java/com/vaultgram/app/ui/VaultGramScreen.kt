@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,11 +57,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -77,6 +80,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -94,6 +99,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.launch
 import com.vaultgram.app.BuildConfig
 import com.vaultgram.app.data.backup.RestoreMode
 import com.vaultgram.app.data.local.ChatWithLastMessage
@@ -119,8 +125,10 @@ fun VaultGramAppRoot(viewModel: VaultViewModel) {
     val stats by viewModel.stats.collectAsState()
     val statusBanner by viewModel.statusBanner.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
+    val pendingIncomingShare by viewModel.pendingIncomingShare.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val chatListState = rememberLazyListState()
     var showCreateChatDialog by remember { mutableStateOf(false) }
     var showDefaultIconDialog by remember { mutableStateOf(false) }
     var editingChat by remember { mutableStateOf<ChatWithLastMessage?>(null) }
@@ -178,6 +186,7 @@ fun VaultGramAppRoot(viewModel: VaultViewModel) {
     if (activeChat == null) {
         ChatListScreen(
             chats = chats,
+            listState = chatListState,
             searchQuery = globalSearchQuery,
             onSearchQueryChange = { viewModel.updateGlobalSearchQuery(it) },
             messageSearchResults = globalMessageResults,
@@ -222,6 +231,19 @@ fun VaultGramAppRoot(viewModel: VaultViewModel) {
             onDownloadMedia = { msg ->
                 pendingSaveMessage = msg
                 saveMediaLauncher.launch(msg.originalFileName ?: "vaultgram_media")
+            },
+            onCopyAllChatText = {
+                val allTexts = messages.mapNotNull { m ->
+                    m.text.trim().takeIf { it.isNotEmpty() }
+                }
+                if (allTexts.isEmpty()) {
+                    viewModel.showBanner("当前聊天暂无文字可复制")
+                } else {
+                    val joined = allTexts.joinToString("\n")
+                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText(activeChat.name, joined))
+                    viewModel.showBanner("已一键复制本聊天全部文字（共 ${allTexts.size} 条）")
+                }
             },
             onCopyMessage = { msg ->
                 val content = msg.text.ifBlank { msg.originalFileName.orEmpty() }
@@ -305,13 +327,17 @@ fun VaultGramAppRoot(viewModel: VaultViewModel) {
     viewerMessage?.let { msg ->
         val fileName = msg.mediaFileName
         if (fileName != null) {
+            val imageMessages = remember(messages) {
+                messages.filter { it.type == "IMAGE" && it.mediaFileName != null }
+            }
             MediaViewerDialog(
-                message = msg,
-                file = viewModel.getMediaFile(fileName),
+                initialMessage = msg,
+                imageMessages = imageMessages,
+                getMediaFile = { viewModel.getMediaFile(it) },
                 onDismiss = { viewerMessage = null },
-                onDownloadOriginal = {
-                    pendingSaveMessage = msg
-                    saveMediaLauncher.launch(msg.originalFileName ?: "vaultgram_media")
+                onDownloadOriginal = { targetMsg ->
+                    pendingSaveMessage = targetMsg
+                    saveMediaLauncher.launch(targetMsg.originalFileName ?: "vaultgram_media")
                 }
             )
         }
@@ -332,6 +358,17 @@ fun VaultGramAppRoot(viewModel: VaultViewModel) {
         MessageDetailsDialog(
             message = msg,
             onDismiss = { detailsMessage = null }
+        )
+    }
+
+    pendingIncomingShare?.let { sharePayload ->
+        ShareTargetPickerDialog(
+            payload = sharePayload,
+            chats = chats,
+            onSelectChat = { targetChat ->
+                viewModel.deliverIncomingShareToChat(targetChat.id, targetChat.name)
+            },
+            onDismiss = { viewModel.dismissIncomingShare() }
         )
     }
 }
@@ -377,6 +414,7 @@ private fun shareMessageViaSystem(
 @Composable
 private fun ChatListScreen(
     chats: List<ChatWithLastMessage>,
+    listState: LazyListState,
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
     messageSearchResults: List<MessageSearchResult>,
@@ -397,7 +435,22 @@ private fun ChatListScreen(
     onDeleteChat: (ChatWithLastMessage) -> Unit
 ) {
     val palette = LocalVaultPalette.current
+    val scope = rememberCoroutineScope()
     var deleteCandidate by remember { mutableStateOf<ChatWithLastMessage?>(null) }
+    val showScrollToTop by remember(listState) {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 120
+        }
+    }
+    val scrollListToTop: () -> Unit = {
+        scope.launch {
+            if (listState.firstVisibleItemIndex > 15) {
+                listState.scrollToItem(0)
+            } else {
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
 
     val filteredChats = remember(chats, searchQuery) {
         if (searchQuery.isBlank()) chats
@@ -414,7 +467,7 @@ private fun ChatListScreen(
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = palette.bgSurface),
                 title = {
-                    Column {
+                    Column(modifier = Modifier.clickable { scrollListToTop() }) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 "电邮",
@@ -480,13 +533,28 @@ private fun ChatListScreen(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = onCreateChatClick,
-                containerColor = palette.accent,
-                contentColor = Color.White,
-                shape = CircleShape
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Default.Add, contentDescription = "新建聊天")
+                if (showScrollToTop) {
+                    SmallFloatingActionButton(
+                        onClick = scrollListToTop,
+                        containerColor = palette.bgSurface,
+                        contentColor = palette.accent,
+                        shape = CircleShape
+                    ) {
+                        Icon(Icons.Default.VerticalAlignTop, contentDescription = "回到最顶端")
+                    }
+                }
+                FloatingActionButton(
+                    onClick = onCreateChatClick,
+                    containerColor = palette.accent,
+                    contentColor = Color.White,
+                    shape = CircleShape
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "新建聊天")
+                }
             }
         }
     ) { padding ->
@@ -530,6 +598,7 @@ private fun ChatListScreen(
             )
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = 84.dp)
             ) {
@@ -788,6 +857,7 @@ private fun ChatDetailScreen(
     onAttachMedia: () -> Unit,
     onOpenMedia: (MessageEntity) -> Unit,
     onDownloadMedia: (MessageEntity) -> Unit,
+    onCopyAllChatText: () -> Unit,
     onCopyMessage: (MessageEntity) -> Unit,
     onEditMessage: (MessageEntity) -> Unit,
     onShareMessage: (MessageEntity) -> Unit,
@@ -802,7 +872,22 @@ private fun ChatDetailScreen(
     var currentMatchCursor by remember { mutableIntStateOf(0) }
     var focusedMessageId by remember { mutableStateOf<String?>(null) }
 
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val showScrollToTop by remember(listState) {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 120
+        }
+    }
+    val scrollChatToTop: () -> Unit = {
+        scope.launch {
+            if (listState.firstVisibleItemIndex > 15) {
+                listState.scrollToItem(0)
+            } else {
+                listState.animateScrollToItem(0)
+            }
+        }
+    }
 
     val matchingIndices = remember(messages, inChatQuery) {
         val q = inChatQuery.trim()
@@ -881,7 +966,10 @@ private fun ChatDetailScreen(
                     }
                 },
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable { scrollChatToTop() }
+                    ) {
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -910,6 +998,13 @@ private fun ChatDetailScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = onCopyAllChatText) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "一键复制本聊天文字",
+                            tint = palette.textSecondary
+                        )
+                    }
                     IconButton(
                         onClick = {
                             if (isSearchingInChat) {
@@ -1068,12 +1163,13 @@ private fun ChatDetailScreen(
                 HorizontalDivider(color = palette.divider)
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                 items(messages, key = { it.id }) { msg ->
                     var menuOpen by remember { mutableStateOf(false) }
                     val isFocusedMatch = isSearchingInChat && focusedMessageId == msg.id
@@ -1289,6 +1385,24 @@ private fun ChatDetailScreen(
                                 )
                             }
                         }
+                    }
+                }
+                }
+
+                if (showScrollToTop && messages.isNotEmpty()) {
+                    SmallFloatingActionButton(
+                        onClick = scrollChatToTop,
+                        containerColor = palette.bgSurface.copy(alpha = 0.92f),
+                        contentColor = palette.accent,
+                        shape = CircleShape,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 10.dp, end = 12.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.VerticalAlignTop,
+                            contentDescription = "回到聊天最顶端"
+                        )
                     }
                 }
             }

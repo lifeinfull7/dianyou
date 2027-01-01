@@ -1,17 +1,36 @@
 package com.vaultgram.app.ui
 
+import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
+import android.graphics.Rect
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -24,6 +43,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -35,7 +55,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -44,9 +68,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -61,7 +93,11 @@ import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.vaultgram.app.data.backup.RestoreMode
 import com.vaultgram.app.data.backup.StorageStats
+import com.vaultgram.app.data.local.ChatWithLastMessage
 import com.vaultgram.app.data.local.MessageEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.vaultgram.app.ui.theme.LocalVaultPalette
 import java.io.File
 import java.text.SimpleDateFormat
@@ -445,12 +481,87 @@ fun BackupRestoreDialog(
     )
 }
 
+private data class LoadedImageVisual(
+    val width: Int,
+    val height: Int,
+    val isLongImage: Boolean,
+    val tiles: List<ImageBitmap> = emptyList()
+)
+
+private suspend fun loadImageVisual(file: File): LoadedImageVisual? = withContext(Dispatchers.IO) {
+    runCatching {
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+        val rawW = boundsOpts.outWidth
+        val rawH = boundsOpts.outHeight
+        if (rawW <= 0 || rawH <= 0) return@runCatching null
+
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val isRotated = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+            orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+            orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+            orientation == ExifInterface.ORIENTATION_TRANSVERSE
+
+        val displayW = if (isRotated) rawH else rawW
+        val displayH = if (isRotated) rawW else rawH
+        val isLongImage = displayH.toFloat() / displayW.toFloat() >= 2.2f
+
+        // 长截图采用原生 BitmapRegionDecoder 分块高清解码，避免模糊与 GPU 纹理超限
+        val tiles = mutableListOf<ImageBitmap>()
+        if (isLongImage && orientation == ExifInterface.ORIENTATION_NORMAL) {
+            runCatching {
+                val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    BitmapRegionDecoder.newInstance(file.absolutePath)
+                } else {
+                    @Suppress("DEPRECATION")
+                    BitmapRegionDecoder.newInstance(file.absolutePath, false)
+                }
+                try {
+                    var sample = 1
+                    while (rawW / sample > 1440) {
+                        sample *= 2
+                    }
+                    val stripHeight = 2048 * sample
+                    var top = 0
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                    }
+                    while (top < rawH) {
+                        val bottom = minOf(top + stripHeight, rawH)
+                        val bmp = decoder.decodeRegion(Rect(0, top, rawW, bottom), decodeOpts)
+                        if (bmp != null) {
+                            tiles.add(bmp.asImageBitmap())
+                        }
+                        top = bottom
+                    }
+                } finally {
+                    decoder.recycle()
+                }
+            }
+        }
+
+        LoadedImageVisual(
+            width = displayW,
+            height = displayH,
+            isLongImage = isLongImage,
+            tiles = tiles
+        )
+    }.getOrNull()
+}
+
 @Composable
 fun MediaViewerDialog(
-    message: MessageEntity,
-    file: File,
+    initialMessage: MessageEntity,
+    imageMessages: List<MessageEntity>,
+    getMediaFile: (String) -> File,
     onDismiss: () -> Unit,
-    onDownloadOriginal: () -> Unit
+    onDownloadOriginal: (MessageEntity) -> Unit
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -461,39 +572,333 @@ fun MediaViewerDialog(
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            if (message.type == "IMAGE") {
-                var scale by remember { mutableFloatStateOf(1f) }
-                AsyncImage(
-                    model = file,
-                    contentDescription = message.originalFileName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTransformGestures { _, _, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(1f, 5f)
+            val isImageMode = initialMessage.type == "IMAGE"
+            val gallery = remember(initialMessage.id, imageMessages) {
+                if (isImageMode) {
+                    if (imageMessages.any { it.id == initialMessage.id }) imageMessages
+                    else listOf(initialMessage)
+                } else {
+                    listOf(initialMessage)
+                }
+            }
+            val initialIndex = remember(initialMessage.id, gallery) {
+                gallery.indexOfFirst { it.id == initialMessage.id }.coerceAtLeast(0)
+            }
+            val pagerState = rememberPagerState(initialPage = initialIndex) { gallery.size }
+            val currentMessage = if (isImageMode) {
+                gallery.getOrElse(pagerState.currentPage) { initialMessage }
+            } else {
+                initialMessage
+            }
+
+            var isCurrentPageZoomed by remember { mutableStateOf(false) }
+            var currentPageCanScrollTop by remember { mutableStateOf(false) }
+            var scrollToTopSignal by remember { mutableIntStateOf(0) }
+
+            LaunchedEffect(pagerState.currentPage) {
+                isCurrentPageZoomed = false
+                currentPageCanScrollTop = false
+            }
+
+            if (isImageMode) {
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = !isCurrentPageZoomed,
+                    modifier = Modifier.fillMaxSize()
+                ) { page ->
+                    val pageMsg = gallery[page]
+                    val pageFile = pageMsg.mediaFileName?.let { getMediaFile(it) }
+                    val scope = rememberCoroutineScope()
+
+                    var loadedVisual by remember(pageMsg.id) { mutableStateOf<LoadedImageVisual?>(null) }
+                    var containerSize by remember(pageMsg.id) { mutableStateOf(IntSize.Zero) }
+                    var scale by remember(pageMsg.id) { mutableFloatStateOf(1f) }
+                    val offsetXAnim = remember(pageMsg.id) { Animatable(0f) }
+                    val offsetYAnim = remember(pageMsg.id) { Animatable(0f) }
+
+                    val latestVisual by rememberUpdatedState(loadedVisual)
+                    val latestContainerSize by rememberUpdatedState(containerSize)
+                    val latestCurrentPage by rememberUpdatedState(pagerState.currentPage)
+
+                    LaunchedEffect(pageFile?.absolutePath) {
+                        if (pageFile != null && pageFile.exists()) {
+                            loadedVisual = loadImageVisual(pageFile)
+                        }
+                    }
+
+                    fun computeMaxOffsets(targetScale: Float): Pair<Float, Float> {
+                        val cw = latestContainerSize.width.toFloat()
+                        val ch = latestContainerSize.height.toFloat()
+                        if (cw <= 0f || ch <= 0f) return 0f to 0f
+                        val visual = latestVisual
+                        val fittedW: Float
+                        val fittedH: Float
+                        if (visual != null && visual.width > 0 && visual.height > 0) {
+                            val imgRatio = visual.width.toFloat() / visual.height.toFloat()
+                            val boxRatio = cw / ch
+                            if (imgRatio > boxRatio) {
+                                fittedW = cw
+                                fittedH = cw / imgRatio
+                            } else {
+                                fittedH = ch
+                                fittedW = ch * imgRatio
+                            }
+                        } else {
+                            fittedW = cw
+                            fittedH = ch
+                        }
+                        val maxX = ((fittedW * targetScale - cw) / 2f).coerceAtLeast(0f)
+                        val maxY = ((fittedH * targetScale - ch) / 2f).coerceAtLeast(0f)
+                        return maxX to maxY
+                    }
+
+                    fun computeFitWidthScale(): Float {
+                        val cw = latestContainerSize.width.toFloat()
+                        val ch = latestContainerSize.height.toFloat()
+                        val visual = latestVisual ?: return 2.5f
+                        if (cw <= 0f || ch <= 0f || visual.width <= 0 || visual.height <= 0) return 2.5f
+                        val imgRatio = visual.width.toFloat() / visual.height.toFloat()
+                        val boxRatio = cw / ch
+                        return if (imgRatio < boxRatio) {
+                            (boxRatio / imgRatio).coerceIn(1f, 20f)
+                        } else {
+                            2.5f
+                        }
+                    }
+
+                    fun computeMaxAllowedScale(): Float {
+                        return maxOf(6f, computeFitWidthScale() * 3f).coerceAtMost(25f)
+                    }
+
+                    fun syncZoomFlags(newScale: Float) {
+                        if (latestCurrentPage == page) {
+                            val (_, maxY) = computeMaxOffsets(newScale)
+                            isCurrentPageZoomed = newScale > 1.01f
+                            currentPageCanScrollTop = newScale > 1.01f && maxY > 10f
+                        }
+                    }
+
+                    LaunchedEffect(pagerState.currentPage, scale, containerSize, loadedVisual) {
+                        if (pagerState.currentPage != page) {
+                            scale = 1f
+                            offsetXAnim.updateBounds(null, null)
+                            offsetYAnim.updateBounds(null, null)
+                            offsetXAnim.snapTo(0f)
+                            offsetYAnim.snapTo(0f)
+                        } else {
+                            syncZoomFlags(scale)
+                        }
+                    }
+
+                    LaunchedEffect(scrollToTopSignal) {
+                        if (scrollToTopSignal > 0 && pagerState.currentPage == page) {
+                            val (_, maxY) = computeMaxOffsets(scale)
+                            offsetYAnim.stop()
+                            offsetYAnim.updateBounds(-maxY, maxY)
+                            offsetYAnim.animateTo(maxY)
+                        }
+                    }
+
+                    if (pageFile != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .onSizeChanged { containerSize = it }
+                                .pointerInput(pageMsg.id) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            scope.launch {
+                                                offsetXAnim.stop()
+                                                offsetYAnim.stop()
+                                                if (scale > 1.05f) {
+                                                    scale = 1f
+                                                    syncZoomFlags(1f)
+                                                    offsetXAnim.updateBounds(null, null)
+                                                    offsetYAnim.updateBounds(null, null)
+                                                    offsetXAnim.snapTo(0f)
+                                                    offsetYAnim.snapTo(0f)
+                                                } else {
+                                                    val visual = latestVisual
+                                                    val maxAllowed = computeMaxAllowedScale()
+                                                    val targetScale = if (visual?.isLongImage == true) {
+                                                        maxOf(2.5f, computeFitWidthScale()).coerceAtMost(maxAllowed)
+                                                    } else {
+                                                        2.5f
+                                                    }
+                                                    scale = targetScale
+                                                    syncZoomFlags(targetScale)
+                                                    val (newMaxX, newMaxY) = computeMaxOffsets(targetScale)
+                                                    offsetXAnim.updateBounds(-newMaxX, newMaxX)
+                                                    offsetYAnim.updateBounds(-newMaxY, newMaxY)
+                                                    offsetXAnim.snapTo(0f)
+                                                    // 长截图双击放大后自动定位到最顶端，方便从上往下顺畅阅读
+                                                    offsetYAnim.snapTo(
+                                                        if (visual?.isLongImage == true) newMaxY else 0f
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    )
+                                }
+                                .pointerInput(pageMsg.id) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        if (scale > 1.01f) {
+                                            scope.launch {
+                                                offsetXAnim.stop()
+                                                offsetYAnim.stop()
+                                            }
+                                        }
+                                        val velocityTracker = VelocityTracker()
+                                        var currentX = offsetXAnim.value
+                                        var currentY = offsetYAnim.value
+                                        var hasDraggedSingleFinger = false
+                                        var hadMultiTouch = false
+
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val pressedChanges = event.changes.filter { it.pressed }
+                                            val pointerCount = pressedChanges.size
+                                            if (pointerCount > 1) {
+                                                hadMultiTouch = true
+                                            }
+
+                                            if (pointerCount > 1 || scale > 1.01f) {
+                                                val zoomChange = event.calculateZoom()
+                                                val panChange = event.calculatePan()
+                                                val maxAllowed = computeMaxAllowedScale()
+                                                val newScale = (scale * zoomChange).coerceIn(1f, maxAllowed)
+                                                val (maxX, maxY) = computeMaxOffsets(newScale)
+
+                                                if (newScale > 1.01f) {
+                                                    currentX = (currentX + panChange.x).coerceIn(-maxX, maxX)
+                                                    currentY = (currentY + panChange.y).coerceIn(-maxY, maxY)
+                                                    val snapX = currentX
+                                                    val snapY = currentY
+                                                    scale = newScale
+                                                    syncZoomFlags(newScale)
+                                                    scope.launch {
+                                                        offsetXAnim.updateBounds(-maxX, maxX)
+                                                        offsetYAnim.updateBounds(-maxY, maxY)
+                                                        offsetXAnim.snapTo(snapX)
+                                                        offsetYAnim.snapTo(snapY)
+                                                    }
+                                                    if (pointerCount == 1 && !hadMultiTouch) {
+                                                        val ch = pressedChanges.first()
+                                                        velocityTracker.addPosition(ch.uptimeMillis, ch.position)
+                                                        if (panChange != Offset.Zero) {
+                                                            hasDraggedSingleFinger = true
+                                                        }
+                                                    }
+                                                    event.changes.forEach {
+                                                        if (it.positionChanged()) it.consume()
+                                                    }
+                                                } else {
+                                                    currentX = 0f
+                                                    currentY = 0f
+                                                    scale = 1f
+                                                    syncZoomFlags(1f)
+                                                    scope.launch {
+                                                        offsetXAnim.updateBounds(null, null)
+                                                        offsetYAnim.updateBounds(null, null)
+                                                        offsetXAnim.snapTo(0f)
+                                                        offsetYAnim.snapTo(0f)
+                                                    }
+                                                    if (pointerCount > 1) {
+                                                        event.changes.forEach {
+                                                            if (it.positionChanged()) it.consume()
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+
+                                        if (hasDraggedSingleFinger && !hadMultiTouch && scale > 1.01f) {
+                                            val velocity = velocityTracker.calculateVelocity()
+                                            val (maxX, maxY) = computeMaxOffsets(scale)
+                                            scope.launch {
+                                                offsetXAnim.updateBounds(-maxX, maxX)
+                                                offsetXAnim.animateDecay(
+                                                    initialVelocity = velocity.x,
+                                                    animationSpec = exponentialDecay(frictionMultiplier = 1.8f)
+                                                )
+                                            }
+                                            scope.launch {
+                                                offsetYAnim.updateBounds(-maxY, maxY)
+                                                offsetYAnim.animateDecay(
+                                                    initialVelocity = velocity.y,
+                                                    animationSpec = exponentialDecay(frictionMultiplier = 1.8f)
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            val visual = loadedVisual
+                            if (visual != null && visual.isLongImage && visual.tiles.isNotEmpty()) {
+                                val imgRatio = visual.width.toFloat() / visual.height.toFloat()
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .aspectRatio(imgRatio, matchHeightConstraintsFirst = true)
+                                        .graphicsLayer(
+                                            scaleX = scale,
+                                            scaleY = scale,
+                                            translationX = offsetXAnim.value,
+                                            translationY = offsetYAnim.value
+                                        )
+                                ) {
+                                    visual.tiles.forEach { tile ->
+                                        Image(
+                                            bitmap = tile,
+                                            contentDescription = pageMsg.originalFileName,
+                                            contentScale = ContentScale.FillBounds,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .weight(tile.height.toFloat())
+                                        )
+                                    }
+                                }
+                            } else {
+                                AsyncImage(
+                                    model = pageFile,
+                                    contentDescription = pageMsg.originalFileName,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer(
+                                            scaleX = scale,
+                                            scaleY = scale,
+                                            translationX = offsetXAnim.value,
+                                            translationY = offsetYAnim.value
+                                        )
+                                )
                             }
                         }
-                        .graphicsLayer(scaleX = scale, scaleY = scale)
-                )
-            } else if (message.type == "VIDEO") {
-                AndroidView(
-                    factory = { ctx ->
-                        VideoView(ctx).apply {
-                            val controller = MediaController(ctx)
-                            controller.setAnchorView(this)
-                            setMediaController(controller)
-                            setVideoURI(Uri.fromFile(file))
-                            setOnPreparedListener { mp ->
-                                mp.isLooping = false
-                                start()
+                    }
+                }
+            } else if (initialMessage.type == "VIDEO") {
+                val videoFile = initialMessage.mediaFileName?.let { getMediaFile(it) }
+                if (videoFile != null) {
+                    AndroidView(
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                val controller = MediaController(ctx)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setVideoURI(Uri.fromFile(videoFile))
+                                setOnPreparedListener { mp ->
+                                    mp.isLooping = false
+                                    start()
+                                }
                             }
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .align(Alignment.Center)
-                )
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .align(Alignment.Center)
+                    )
+                }
             }
 
             Row(
@@ -507,19 +912,34 @@ fun MediaViewerDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = message.originalFileName ?: "原文件",
+                        text = currentMessage.originalFileName ?: "原文件",
                         color = Color.White,
                         fontSize = 14.sp,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                    val subtitle = if (isImageMode && gallery.size > 1) {
+                        "${pagerState.currentPage + 1} / ${gallery.size} · 无损原文件 · ${formatBytes(currentMessage.fileSize)}"
+                    } else {
+                        "无损原文件 · ${formatBytes(currentMessage.fileSize)}"
+                    }
                     Text(
-                        text = "无损原文件 · ${formatBytes(message.fileSize)}",
+                        text = subtitle,
                         color = Color.LightGray,
                         fontSize = 11.sp
                     )
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                IconButton(onClick = onDownloadOriginal) {
+                Spacer(modifier = Modifier.width(4.dp))
+                if (isImageMode && currentPageCanScrollTop) {
+                    IconButton(onClick = { scrollToTopSignal++ }) {
+                        Icon(
+                            Icons.Default.VerticalAlignTop,
+                            contentDescription = "回到图片最顶端",
+                            tint = Color.White
+                        )
+                    }
+                }
+                IconButton(onClick = { onDownloadOriginal(currentMessage) }) {
                     Icon(Icons.Default.Download, contentDescription = "保存原文件", tint = Color.White)
                 }
                 IconButton(onClick = onDismiss) {
@@ -680,6 +1100,106 @@ fun MessageDetailsDialog(
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text("关闭", color = palette.accent)
+            }
+        }
+    )
+}
+
+@Composable
+fun ShareTargetPickerDialog(
+    payload: IncomingSharePayload,
+    chats: List<ChatWithLastMessage>,
+    onSelectChat: (ChatWithLastMessage) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalVaultPalette.current
+    val summary = buildString {
+        if (payload.uris.isNotEmpty()) {
+            if (payload.uris.size == 1) {
+                append("文件：${payload.displayNames.firstOrNull() ?: "1 个文件"}")
+            } else {
+                append("文件：共 ${payload.uris.size} 个文件")
+            }
+        }
+        if (payload.text.isNotBlank()) {
+            if (isNotEmpty()) append("\n")
+            append("内容：${payload.text}")
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.bgSurface,
+        title = {
+            Column {
+                Text("保存到电邮聊天", color = palette.textPrimary, fontWeight = FontWeight.Bold)
+                Text(
+                    text = summary,
+                    color = palette.textSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            if (chats.isEmpty()) {
+                Text("暂无聊天，请先新建一个聊天室", color = palette.textSecondary, fontSize = 14.sp)
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(chats, key = { it.id }) { chat ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.bgDeep)
+                                .clickable { onSelectChat(chat) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(chat.colorHex)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(chat.emoji, fontSize = 18.sp)
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = chat.name,
+                                    color = palette.textPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (chat.description.isNotBlank()) {
+                                    Text(
+                                        text = chat.description,
+                                        color = palette.textSecondary,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = palette.textSecondary)
             }
         }
     )

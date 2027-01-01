@@ -3,6 +3,7 @@ package com.vaultgram.app.data.repository
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import com.vaultgram.app.data.backup.RestoreMode
 import com.vaultgram.app.data.backup.StorageStats
 import com.vaultgram.app.data.backup.VaultBackupManifest
@@ -152,24 +153,48 @@ class VaultRepository(
         chatId: String,
         uris: List<Uri>,
         caption: String = ""
-    ) = withContext(Dispatchers.IO) {
+    ): Int = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
+        var savedCount = 0
         uris.forEachIndexed { index, uri ->
-            val mimeType = resolver.getType(uri) ?: "application/octet-stream"
-            val originalName = queryFileName(uri) ?: "file_${System.currentTimeMillis()}"
-            val ext = originalName.substringAfterLast('.', "").take(10)
-            val storedFileName = if (ext.isNotEmpty()) {
-                "${UUID.randomUUID()}.$ext"
+            val originalName = resolveDisplayName(uri) ?: "file_${System.currentTimeMillis()}"
+            val rawExt = if (originalName.contains('.')) {
+                originalName.substringAfterLast('.', "").filter { it.isLetterOrDigit() }.take(10)
+            } else ""
+            val detectedMime = runCatching { resolver.getType(uri) }.getOrNull()
+            val fallbackMime = if (rawExt.isNotEmpty()) {
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(rawExt.lowercase())
+            } else null
+            val mimeType = when {
+                !detectedMime.isNullOrBlank() && detectedMime != "application/octet-stream" -> detectedMime
+                !fallbackMime.isNullOrBlank() -> fallbackMime
+                !detectedMime.isNullOrBlank() -> detectedMime
+                else -> "application/octet-stream"
+            }
+            val finalExt = rawExt.ifEmpty {
+                MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType).orEmpty()
+                    .filter { it.isLetterOrDigit() }.take(10)
+            }
+            val storedFileName = if (finalExt.isNotEmpty()) {
+                "${UUID.randomUUID()}.$finalExt"
             } else {
                 UUID.randomUUID().toString()
             }
             val targetFile = getMediaFile(storedFileName)
 
-            resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
-                }
-            } ?: return@forEachIndexed
+            val copied = runCatching {
+                resolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(targetFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                    true
+                } ?: false
+            }.getOrDefault(false)
+
+            if (!copied) {
+                if (targetFile.exists()) targetFile.delete()
+                return@forEachIndexed
+            }
 
             val type = when {
                 mimeType.startsWith("image/") -> "IMAGE"
@@ -183,7 +208,7 @@ class VaultRepository(
                     id = UUID.randomUUID().toString(),
                     chatId = chatId,
                     type = type,
-                    text = if (index == 0) caption.trim() else "",
+                    text = if (savedCount == 0) caption.trim() else "",
                     mediaFileName = storedFileName,
                     originalFileName = originalName,
                     mimeType = mimeType,
@@ -192,8 +217,12 @@ class VaultRepository(
                 )
             )
             touchChat(chatId, now)
+            savedCount++
         }
+        savedCount
     }
+
+    fun resolveDisplayName(uri: Uri): String? = queryFileName(uri)
 
     suspend fun editMessage(message: MessageEntity, newText: String): Boolean =
         withContext(Dispatchers.IO) {
@@ -361,12 +390,15 @@ class VaultRepository(
     }
 
     private fun queryFileName(uri: Uri): String? {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) {
-                return cursor.getString(idx)
+        runCatching {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) {
+                    val name = cursor.getString(idx)
+                    if (!name.isNullOrBlank()) return name
+                }
             }
         }
-        return uri.lastPathSegment
+        return uri.lastPathSegment?.substringAfterLast('/')
     }
 }

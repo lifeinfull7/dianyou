@@ -21,6 +21,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
 
+data class IncomingSharePayload(
+    val text: String = "",
+    val uris: List<Uri> = emptyList(),
+    val displayNames: List<String> = emptyList()
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -73,6 +79,9 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isBusy = MutableStateFlow(false)
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
+
+    private val _pendingIncomingShare = MutableStateFlow<IncomingSharePayload?>(null)
+    val pendingIncomingShare: StateFlow<IncomingSharePayload?> = _pendingIncomingShare.asStateFlow()
 
     init {
         viewModelScope.launch {
@@ -136,6 +145,54 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearStatusBanner() {
         _statusBanner.value = null
+    }
+
+    fun setIncomingShare(text: String, uris: List<Uri>) {
+        val cleanText = text.trim()
+        val cleanUris = uris.distinct()
+        if (cleanText.isEmpty() && cleanUris.isEmpty()) return
+        val names = cleanUris.map { uri -> repo.resolveDisplayName(uri) ?: "未命名文件" }
+        _pendingIncomingShare.value = IncomingSharePayload(
+            text = cleanText,
+            uris = cleanUris,
+            displayNames = names
+        )
+    }
+
+    fun dismissIncomingShare() {
+        _pendingIncomingShare.value = null
+    }
+
+    fun deliverIncomingShareToChat(chatId: String, chatName: String) {
+        val payload = _pendingIncomingShare.value ?: return
+        _pendingIncomingShare.value = null
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                var savedOk = false
+                if (payload.uris.isNotEmpty()) {
+                    val count = repo.sendMediaUris(chatId, payload.uris, payload.text)
+                    if (count > 0) {
+                        savedOk = true
+                    } else if (payload.text.isNotEmpty()) {
+                        repo.sendTextMessage(chatId, payload.text)
+                        savedOk = true
+                    }
+                } else if (payload.text.isNotEmpty()) {
+                    repo.sendTextMessage(chatId, payload.text)
+                    savedOk = true
+                }
+                _selectedChatId.value = chatId
+                refreshStats()
+                _statusBanner.value = if (savedOk) {
+                    "已保存到「$chatName」"
+                } else {
+                    "无法读取分享的文件，请重试"
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
     }
 
     fun createChat(
